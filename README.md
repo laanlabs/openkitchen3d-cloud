@@ -38,6 +38,7 @@ Hosted on Firebase Hosting (project `openkitchen3d`, site `openkitchen3d-cloud`)
 - **Payload:** raw-DEFLATE + base64url JSON (`src/lib/io/transfer.ts`), so no server is involved.
 - **Round trips:** web-only data (catalog, style, worktop settings, per-unit options, NA/EU SKUs) rides in `openkitchen3d.web`, which iOS keeps verbatim.
 - **Parity:** `tests/interop.test.ts` checks that iOS fixtures (`tests/fixtures/ios`) give the same cabinets and design checks here as on iOS. It also writes this side's fixtures for the iOS tests. To regenerate and check both sides, run `../openkitchen3d-ios/scripts/verify-web-interop.sh`.
+- **Back from OpenPlan3D:** `tests/openplan-return.test.ts` reads our files after OpenPlan3D opened, edited and exported them (`tests/fixtures/openplan`). `scripts/openplan-reexport/run.sh` regenerates those files with an OpenPlan3D checkout and copies them to the iOS tests.
 
 ## Develop
 
