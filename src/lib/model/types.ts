@@ -31,6 +31,9 @@ export interface Opening {
   height: number;
   sillHeight: number;
   hingeLeft?: boolean;
+  /** Carried through from OpenPlan3D files so a round trip keeps them; the planner draws neither. */
+  opensInward?: boolean;
+  style?: string;
 }
 
 /** Something a scan recognised (existing fridge, sink…). A reference obstacle, never a design product. */

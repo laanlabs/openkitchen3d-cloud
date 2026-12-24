@@ -32,13 +32,48 @@ async function pipe(bytes: Uint8Array, stream: CompressionStream | Decompression
   return new Uint8Array(await res.arrayBuffer());
 }
 
+/** Longest payload accepted, in characters: the limit OpenPlan3D, OpenLandscape3D and OpenCatio3D share. */
+export const MAX_PAYLOAD_CHARS = 262144;
+/** Most inflated bytes accepted (the iOS app's cap). Raw DEFLATE reaches about 1000:1, so this bounds a crafted link. */
+export const MAX_INFLATED_BYTES = 16 * 1024 * 1024;
+const TOO_LARGE = 'This link holds more data than a kitchen ever needs, so it was not opened.';
+
+/** Inflates chunk by chunk and stops as soon as the output passes `limit` bytes. */
+async function inflate(bytes: Uint8Array, limit: number): Promise<Uint8Array> {
+  const reader = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new Error(TOO_LARGE);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) { out.set(chunk, at); at += chunk.byteLength; }
+  return out;
+}
+
 export async function encodePayload(json: unknown): Promise<string> {
   const bytes = new TextEncoder().encode(JSON.stringify(json));
   return toBase64Url(await pipe(bytes, new CompressionStream('deflate-raw')));
 }
 
-export async function decodePayload(payload: string): Promise<unknown> {
-  const bytes = await pipe(fromBase64Url(payload.trim()), new DecompressionStream('deflate-raw'));
+export async function decodePayload(payload: string, limit = MAX_INFLATED_BYTES): Promise<unknown> {
+  const text = payload.trim();
+  if (text.length > MAX_PAYLOAD_CHARS) throw new Error(TOO_LARGE);
+  let bytes: Uint8Array;
+  try {
+    bytes = await inflate(fromBase64Url(text), limit);
+  } catch (e) {
+    if (e instanceof Error && e.message === TOO_LARGE) throw e;
+    throw new Error('This link is incomplete or damaged.');
+  }
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 

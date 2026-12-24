@@ -5,7 +5,7 @@
   import Logo from './Logo.svelte';
   import MiniPlan from './MiniPlan.svelte';
   import { decodePayload } from '../io/transfer';
-  import { fromOpenPlan, isOpenPlanJson, isWebProject } from '../io/openplan';
+  import { fromOpenPlan, isOpenPlanJson, isWebProject, storyCount } from '../io/openplan';
   import { loadProject, saveProject } from '../io/storage';
   import { track } from '../firebase';
 
@@ -16,6 +16,8 @@
   let project = $state<Project | null>(null);
   let existing = $state<Project | null>(null);
   let producer = $state('');
+  /** Floors in the linked plan; a kitchen is read from one of them. */
+  let floors = $state(1);
   let confirmReplace = $state(false);
   /** The copy already in this browser was edited after the one in the link. */
   const newerHere = $derived(!!existing && !!project && existing.updatedAt > project.updatedAt);
@@ -25,7 +27,9 @@
       if (version !== 'v1') throw new Error(`This link uses transfer format “${version}”, which this version of the planner does not understand. Update the iOS app or reload the page.`);
       const j = (await decodePayload(payload)) as Record<string, any>;
       if (!isWebProject(j) && !isOpenPlanJson(j)) throw new Error('The link does not contain a kitchen.');
-      producer = isWebProject(j) ? 'web' : (j.openkitchen3d?.producer ?? 'ios');
+      // A plan without a kitchen block was drawn in OpenPlan3D (its Open in OpenKitchen3D link).
+      producer = isWebProject(j) ? 'web' : j.openkitchen3d ? (j.openkitchen3d.producer ?? 'ios') : 'openplan';
+      floors = storyCount(j);
       project = fromOpenPlan(j);
       existing = (await loadProject(project.id)) ?? null;
       phase = 'ready';
@@ -38,7 +42,7 @@
   async function open(mode: 'new' | 'replace' | 'copy') {
     if (!project) return;
     const p: Project = mode === 'copy'
-      ? { ...project, id: uid(), name: `${project.name} (from ${producer === 'web' ? 'web' : 'iPhone'})` }
+      ? { ...project, id: uid(), name: `${project.name} (from ${producer === 'web' ? 'web' : producer === 'openplan' ? 'OpenPlan3D' : 'iPhone'})` }
       : { ...project, updatedAt: new Date().toISOString() };
     // Replacing a newer local copy keeps it in the library, so the overwrite can be undone.
     if (mode === 'replace' && existing && newerHere) {
@@ -60,10 +64,13 @@
       <p class="err">{error}</p>
       <a class="btn" href="#/">Go to your kitchens</a>
     {:else if project}
-      <span class="from">{producer === 'web' ? 'Shared from OpenKitchen3D web' : 'Sent from the OpenKitchen3D iOS app'}</span>
+      <span class="from">{producer === 'web' ? 'Shared from OpenKitchen3D web' : producer === 'openplan' ? 'Opened from OpenPlan3D' : 'Sent from the OpenKitchen3D iOS app'}</span>
       <h1>{project.name}</h1>
       <p class="muted">{project.walls.length} walls · {project.openings.length} doors & windows · {project.kitchen.cabinets.length} units{project.fixtures.length ? ` · ${project.fixtures.length} scanned fixtures` : ''}</p>
       <div class="plan"><MiniPlan {project} height={260} /></div>
+      {#if floors > 1}
+        <p class="note">This plan has {floors} floors. Only the floor with the kitchen is opened here; the others stay in OpenPlan3D.</p>
+      {/if}
       {#if !project.walls.every((w) => w.verified) || !project.ceilingVerified}
         <p class="note">Some dimensions aren't field-verified yet — check them before ordering.</p>
       {/if}

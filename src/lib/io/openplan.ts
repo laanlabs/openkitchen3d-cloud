@@ -8,6 +8,9 @@ import { defaultCurrency, withCatalogCurrency } from '../model/currency';
 import { catalogVersion, COUNTERTOP, defaultStyle, product } from '../catalog/catalog';
 
 export const KITCHEN_SCHEMA = 'openkitchen3d/ios-project@0.1';
+/** The opening styles OpenPlan3D's validateRoomPlan admits; anything else would make it refuse the file. */
+const DOOR_STYLES = ['single', 'double', 'sliding', 'patio'];
+const WINDOW_STYLES = ['fixed', 'sliding'];
 const m = (mm: number) => mm / 1000; // full precision, like the iOS exporter
 
 export function transform(cx: number, cz: number, angle: number, y: number): number[] {
@@ -65,8 +68,12 @@ export function toOpenPlan(p: Project, opts: { embedWebProject?: boolean } = {})
       category: { [o.kind]: {} },
       story: 0
     };
-    if (o.kind === 'door') { d.style = o.width > 1200 ? 'double' : 'single'; d.hingeLeft = o.hingeLeft ?? true; d.opensInward = true; doors.push(d); }
-    else if (o.kind === 'window') { d.style = 'fixed'; d.sillHeight = m(o.sillHeight); windows.push(d); }
+    if (o.kind === 'door') {
+      d.style = DOOR_STYLES.includes(o.style ?? '') ? o.style : o.width > 1200 ? 'double' : 'single';
+      d.hingeLeft = o.hingeLeft ?? true;
+      d.opensInward = o.opensInward ?? true;
+      doors.push(d);
+    } else if (o.kind === 'window') { d.style = WINDOW_STYLES.includes(o.style ?? '') ? o.style : 'fixed'; d.sillHeight = m(o.sillHeight); windows.push(d); }
     else openings.push(d);
   }
   const objects: unknown[] = [];
@@ -189,7 +196,16 @@ function readOpenPlan(j: Json, fallbackName: string): Project {
   const extras: Partial<WebExtras> = block?.web ?? {};
   const style = { ...defaultStyle, ...(extras.style ?? {}) };
   const verification = block?.verification ?? {};
-  const walls: Wall[] = (j.walls ?? []).map((w: Json) => {
+  const cabinetMeta = new Map<string, Json>((block?.cabinets ?? []).map((c: Json) => [String(c.id), c]));
+  // A kitchen is one room on one floor. An OpenPlan3D plan can have several floors (`story`), which
+  // share plan coordinates, so only the kitchen's floor is read.
+  const story = kitchenStory(j, cabinetMeta);
+  const onStory = (list: unknown): Json[] => (Array.isArray(list) ? list.filter((x) => story === undefined || storyOf(x) === story) : []);
+  const section: Json | undefined = onStory(j.sections).find((x) => x?.label === 'kitchen') ?? onStory(j.sections)[0];
+  // OpenPlan3D for iPhone can write a wall dragged down to a point (length 0). It has no direction, so
+  // it is left out with its doors and windows, as OpenPlan3D's own importer does.
+  const collapsed = new Set<unknown>(onStory(j.walls).filter((w) => !(w?.dimensions?.[0] >= COLLAPSED)).map((w) => w.identifier));
+  const walls: Wall[] = onStory(j.walls).filter((w) => !collapsed.has(w.identifier)).map((w: Json) => {
     const ps = pose(w.transform);
     const L = w.dimensions[0] * 1000;
     const d = v(Math.cos(ps.angle), Math.sin(ps.angle));
@@ -205,7 +221,8 @@ function readOpenPlan(j: Json, fallbackName: string): Project {
   });
   const openings: Opening[] = [];
   const readOpenings = (list: Json[] | undefined, kind: Opening['kind']) => {
-    for (const o of list ?? []) {
+    for (const o of onStory(list)) {
+      if (collapsed.has(o.parentIdentifier)) continue;
       const ps = pose(o.transform);
       let wall = walls.find((w) => w.id === o.parentIdentifier);
       if (!wall) {
@@ -218,7 +235,10 @@ function readOpenPlan(j: Json, fallbackName: string): Project {
       openings.push({
         id: String(o.identifier ?? uid()), wallId: wall.id, kind,
         position: Math.min(1, Math.max(0, alongWall(wall, ps) / wallLength(wall))),
-        width: o.dimensions[0] * 1000, height, sillHeight: Math.max(0, sill), hingeLeft: o.hingeLeft ?? true
+        width: o.dimensions[0] * 1000, height, sillHeight: Math.max(0, sill), hingeLeft: o.hingeLeft ?? true,
+        // Kept for the trip back; the planner itself draws neither.
+        ...(kind === 'door' && o.opensInward === false ? { opensInward: false } : {}),
+        ...(kind !== 'opening' && typeof o.style === 'string' ? { style: o.style } : {})
       });
     }
   };
@@ -226,43 +246,51 @@ function readOpenPlan(j: Json, fallbackName: string): Project {
   readOpenings(j.windows, 'window');
   readOpenings(j.openings, 'opening');
 
-  const cabinetMeta = new Map<string, Json>((block?.cabinets ?? []).map((c: Json) => [String(c.id), c]));
   const fixtures: Fixture[] = [];
   const cabinets: KitchenCabinetInstance[] = [];
-  for (const o of j.objects ?? []) {
+  for (const o of onStory(j.objects)) {
     const ps = pose(o.transform);
     const meta = cabinetMeta.get(String(o.identifier));
     const [w, h, d] = (o.dimensions as number[]).map((x) => x * 1000);
     if (meta) {
       const prod = product(meta.productId);
-      cabinets.push({
+      // The block describes the cabinet as its planner last saw it; the object is where and how big it
+      // is now. They agree in our own files. After an edit in OpenPlan3D (which rewrites the objects and
+      // returns the block untouched) the object wins, so a resize or a lift made there arrives.
+      const size = (kept: unknown, now: number) => (finite(kept) && Math.abs((kept as number) - now) < SAME ? (kept as number) : now) * 1000;
+      const height = size(meta.height, o.dimensions[1]);
+      const cabinet: KitchenCabinetInstance = {
         id: String(o.identifier),
         productId: prod ? prod.id : String(meta.productId),
         sku: meta.sku ?? o.attributes?.sku ?? '',
         family: prod?.family ?? iosFamily(meta.family),
-        wallId: meta.wallId,
-        anchor: { x: ps.x, y: ps.y, elevation: (meta.elevation ?? 0) * 1000 },
+        anchor: { x: ps.x, y: ps.y, elevation: size(meta.elevation, Math.max(0, o.transform[13] - height / 2000)) },
         rotation: deg(ps.angle),
-        width: (meta.width ?? o.dimensions[0]) * 1000,
-        height: (meta.height ?? o.dimensions[1]) * 1000,
-        depth: (meta.depth ?? o.dimensions[2]) * 1000,
+        width: size(meta.width, o.dimensions[0]),
+        height,
+        depth: size(meta.depth, o.dimensions[2]),
         configuration: { ...(extras.cabinets?.[String(o.identifier)]?.configuration ?? {}) },
         finishIds: {
           ...(extras.cabinets?.[String(o.identifier)]?.finishIds ?? {}),
           ...(meta.finishId && meta.finishId !== style.front ? { front: meta.finishId } : {})
         },
         ...(extras.cabinets?.[String(o.identifier)]?.priceOverride != null ? { priceOverride: extras.cabinets[String(o.identifier)].priceOverride } : {})
-      });
+      };
+      // "On a wall" only while that wall is in the file and the cabinet still stands against it: a wall
+      // deleted, or a cabinet pulled away, in OpenPlan3D leaves a free-standing unit.
+      const wall = walls.find((w) => w.id === meta.wallId);
+      if (wall && standsAgainst(cabinet, wall)) cabinet.wallId = wall.id;
+      cabinets.push(cabinet);
     } else {
       fixtures.push({ id: String(o.identifier ?? uid()), category: catKey(o.category), center: v(ps.x, ps.y), rotation: deg(ps.angle), width: w, depth: d, height: h });
     }
   }
-  const ceiling = (j.defaults?.ceilingHeight ?? j.sections?.[0]?.ceilingHeight ?? 2.4) * 1000;
+  const ceiling = (j.defaults?.ceilingHeight ?? section?.ceilingHeight ?? 2.4) * 1000;
   const now = new Date().toISOString();
   return {
     schema: 'openkitchen3d/web-project@0.1',
     id: String(block?.projectId ?? uid()),
-    name: String(block?.name ?? j.sections?.[0]?.displayName ?? fallbackName),
+    name: String(block?.name ?? section?.displayName ?? fallbackName),
     createdAt: block?.createdAt ?? now,
     // Keep the sender's edit time so the import screen can warn when the copy here is newer.
     updatedAt: typeof block?.updatedAt === 'string' ? block.updatedAt : now,
@@ -282,6 +310,52 @@ function readOpenPlan(j: Json, fallbackName: string): Project {
       currency: extras.currency ?? defaultCurrency(extras.catalogId ?? 'starter')
     }
   };
+}
+
+/** Metres. Sizes closer than this are the same size written twice (OpenPlan3D rounds to 1e-8 m). */
+const SAME = 0.0005;
+/** Metres: OpenPlan3D's COLLAPSED_WALL_LENGTH. A shorter wall is a point. */
+const COLLAPSED = 1e-6;
+const storyOf = (x: Json) => (Number.isSafeInteger(x?.story) ? (x.story as number) : 0);
+
+/**
+ * The floor to read from a file with several: the one holding most of the kitchen's own cabinets, else
+ * the one with a room labelled or named as a kitchen, else the ground floor, else the lowest floor
+ * that has walls. `undefined` when everything is on one floor.
+ */
+function kitchenStory(j: Json, cabinetMeta: Map<string, Json>): number | undefined {
+  const list = (key: string): Json[] => (Array.isArray(j[key]) ? j[key] : []);
+  const walled = new Set<number>(list('walls').map(storyOf));
+  const all = new Set<number>([...walled, ...list('objects').map(storyOf)]);
+  if (all.size <= 1) return undefined;
+  const counts = new Map<number, number>();
+  for (const o of list('objects')) if (cabinetMeta.has(String(o?.identifier))) counts.set(storyOf(o), (counts.get(storyOf(o)) ?? 0) + 1);
+  if (counts.size) return [...counts].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0];
+  const named = list('sections').find((s) => walled.has(storyOf(s)) && (s?.label === 'kitchen' || /kitchen/i.test(String(s?.displayName ?? ''))));
+  if (named) return storyOf(named);
+  if (walled.has(0) || !walled.size) return 0;
+  return Math.min(...walled);
+}
+
+/** How many floors the file describes (1 for every file OpenKitchen3D writes). */
+export function storyCount(j: unknown): number {
+  if (!j || typeof j !== 'object') return 1;
+  const f = j as Json;
+  const stories = new Set<number>();
+  for (const key of ['walls', 'objects']) if (Array.isArray(f[key])) for (const x of f[key]) stories.add(storyOf(x));
+  return Math.max(1, stories.size);
+}
+
+/** True while `c` has its back on `wall`'s face: parallel to it, beside its length, within 50 mm of flush. */
+function standsAgainst(c: KitchenCabinetInstance, wall: Wall): boolean {
+  const L = wallLength(wall);
+  if (L < 1) return false;
+  const d = wallDir(wall), a = rad(c.rotation);
+  if (Math.abs(Math.cos(a) * d.y - Math.sin(a) * d.x) > 0.05) return false; // about 3°
+  const at = v(c.anchor.x, c.anchor.y), s = alongWall(wall, at);
+  if (s < 0 || s > L) return false;
+  const off = Math.hypot(at.x - (wall.start.x + d.x * s), at.y - (wall.start.y + d.y * s));
+  return Math.abs(off - (wall.thickness / 2 + c.depth / 2)) <= 50;
 }
 
 function distToWall(w: Wall, p: { x: number; y: number }) {
